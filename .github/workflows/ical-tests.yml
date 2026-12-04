@@ -21,6 +21,7 @@ jobs:
         run: |
           docker run --rm studytracker-api:ci python -m pip check
           docker run --rm studytracker-api:ci python -m compileall -q main.py ical_subscription.py ical_export.py
+          docker run --rm studytracker-api:ci python -c 'from ical_export import make_calendar; assert callable(make_calendar)'
           docker run --rm studytracker-api:ci python -c 'from zoneinfo import ZoneInfo; assert ZoneInfo("Europe/Berlin")'
       - name: Report final image size
         run: docker image inspect studytracker-api:ci --format 'Image size in bytes: {{.Size}}'
