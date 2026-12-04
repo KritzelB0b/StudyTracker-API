@@ -19,7 +19,7 @@ RUN groupadd --system --gid 10001 studytracker \
     && useradd --system --uid 10001 --gid 10001 --home-dir /app studytracker
 COPY --from=deps /opt/venv /opt/venv
 WORKDIR /app
-COPY --chown=studytracker:studytracker main.py ical_subscription.py /app/
+COPY --chown=studytracker:studytracker main.py ical_subscription.py ical_export.py /app/
 USER studytracker
 EXPOSE 8080
 CMD ["sh", "-c", "exec uvicorn main:app --host 0.0.0.0 --port ${PORT:-8080}"]
