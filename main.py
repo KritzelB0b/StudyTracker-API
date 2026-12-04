@@ -12,6 +12,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel, EmailStr, Field
 from pwdlib import PasswordHash
 from ical_subscription import fetch_calendar, parse_calendar, normalize_url
+from ical_export import make_calendar
 
 DATABASE_URL = os.environ.get('DATABASE_URL', '')
 JWT_SECRET = os.environ.get('JWT_SECRET', '')
@@ -167,6 +168,79 @@ def read_calendar_feed(payload: CalendarFeed, user_id: int = Depends(auth)):
     except (ValueError, OverflowError) as exc:
         raise HTTPException(422, 'Kalenderformat nicht vollständig lesbar: ' + str(exc)) from None
     return {'events': entries, 'count': len(entries)}
+
+
+
+# Dedicated, revocable calendar capability, separate from the login JWT and public views.
+# Only SHA-256 of the high-entropy secret is stored; plaintext is shown once.
+ICAL_EXPORT_ORIGIN = "https://studytracker-api-production-7134.up.railway.app"
+
+
+@app.on_event("startup")
+def init_iphone_calendar_export():
+    with connect() as conn:
+        conn.execute("""CREATE TABLE IF NOT EXISTS private_calendar_tokens (
+            user_id BIGINT PRIMARY KEY REFERENCES users(id) ON DELETE CASCADE,
+            token_hash TEXT NOT NULL UNIQUE,
+            created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+        )""")
+
+
+@app.get("/calendar/iphone")
+def iphone_calendar_status(user_id: int = Depends(auth)):
+    with connect() as conn:
+        row = conn.execute("SELECT created_at FROM private_calendar_tokens WHERE user_id=%s", (user_id,)).fetchone()
+    return {"active": bool(row), "created_at": row[0].isoformat() if row else None}
+
+
+@app.post("/calendar/iphone")
+def create_iphone_calendar(user_id: int = Depends(auth)):
+    """Create or rotate an independent calendar token; rotation revokes the old one immediately."""
+    token = secrets.token_urlsafe(32)
+    digest = hashlib.sha256(token.encode("ascii")).hexdigest()
+    with connect() as conn:
+        row = conn.execute("""INSERT INTO private_calendar_tokens(user_id,token_hash)
+            VALUES(%s,%s) ON CONFLICT (user_id) DO UPDATE
+            SET token_hash=EXCLUDED.token_hash, created_at=NOW()
+            RETURNING created_at""", (user_id, digest)).fetchone()
+    return {"active": True, "created_at": row[0].isoformat(),
+            "url": ICAL_EXPORT_ORIGIN + "/calendar/iphone/feed/" + token + ".ics"}
+
+
+@app.delete("/calendar/iphone")
+def revoke_iphone_calendar(user_id: int = Depends(auth)):
+    with connect() as conn:
+        conn.execute("DELETE FROM private_calendar_tokens WHERE user_id=%s", (user_id,))
+    return {"active": False}
+
+
+@app.get("/calendar/iphone/feed/{token}.ics")
+def iphone_calendar_feed(token: str):
+    """iOS cannot send app Bearer credentials: the unguessable URL is the sole read credential."""
+    import re
+    from fastapi.responses import Response
+    if not re.fullmatch(r"[A-Za-z0-9_-]{43}", token):
+        raise HTTPException(404, "Kalender nicht gefunden", headers={"Cache-Control": "no-store"})
+    digest = hashlib.sha256(token.encode("ascii")).hexdigest()
+    with connect() as conn:
+        row = conn.execute("""SELECT d.data,d.updated_at FROM private_calendar_tokens t
+            JOIN user_data d ON d.user_id=t.user_id
+            WHERE t.token_hash=%s""", (digest,)).fetchone()
+    if not row:
+        raise HTTPException(404, "Kalender nicht gefunden", headers={"Cache-Control": "no-store"})
+    try:
+        calendar = make_calendar(row[0], row[1])
+    except ValueError:
+        # Never disclose record details or silently return a partial calendar.
+        raise HTTPException(422, "Kalender konnte nicht vollständig erstellt werden") from None
+    return Response(content=calendar, media_type="text/calendar; charset=utf-8", headers={
+        "Cache-Control": "private, no-store, max-age=0",
+        "Pragma": "no-cache",
+        "Referrer-Policy": "no-referrer",
+        "X-Robots-Tag": "noindex, nofollow, noarchive",
+        "X-Content-Type-Options": "nosniff",
+        "Content-Disposition": 'inline; filename="StudyTracker-Lernen-und-Aufgaben.ics"',
+    })
 
 
 @app.get('/sync')
